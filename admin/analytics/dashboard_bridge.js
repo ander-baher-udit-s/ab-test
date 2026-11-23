@@ -6,7 +6,7 @@
   })();
   let pendingInit;
   const bridgeVersion = 1;
-  const patchVersion = '2026.10.27-p11';
+  const patchVersion = '2026.10.27-p12';
   const isLoopback = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
   const params = new URL(location.href).searchParams;
   const explicitFixture = params.get('devFixture') === 'org_3';
@@ -31,15 +31,20 @@
     return out;
   });
   const cacheDbName = 'attendance-dashboard-snapshots-v1';
+  const snapshotSchemaVersion = 3;
   const cacheTtlMs = 7 * 24 * 60 * 60 * 1000;
   const cacheLimit = 3;
   function scopeKey() {
     const auth = context?.authContext ?? context ?? {};
     const required = ['orgId', 'userId', 'email', 'surface'];
     if (!context?.gasEndpoint || required.some(key => !auth[key])) return null;
+    const rawRole = String(context?.authorization?.role || context?.accessRole ||
+      context?.profile?.accessRole || context?.profile?.role || '').trim().toLowerCase();
+    const role = rawRole.includes('admin') ? 'admin' :
+      rawRole.includes('manager') ? 'manager' : rawRole.includes('employee') ? 'employee' : rawRole;
     return JSON.stringify({endpoint: context.gasEndpoint, orgId: auth.orgId,
       userId: auth.userId, email: auth.email, surface: auth.surface,
-      schemaVersion: 1});
+      role, schemaVersion: snapshotSchemaVersion});
   }
   function openCache() {
     return new Promise((resolve, reject) => {
@@ -78,7 +83,7 @@
       return request;
     });
     if (!cached || Date.now() - cached.savedAt > cacheTtlMs ||
-        cached.manifest?.schemaVersion !== 1 || !cached.manifest?.datasetVersion ||
+        cached.manifest?.schemaVersion !== snapshotSchemaVersion || !cached.manifest?.datasetVersion ||
         !cached.datasets) return null;
     return cached;
   }
@@ -103,10 +108,11 @@
     if (key) await cacheRequest('readwrite', store => store.delete(key));
   }
   async function getModules() {
-    const [duckdb, core] = await Promise.all([
+    const [duckdb, core, access] = await Promise.all([
       globalThis.duckdbWasmReady,
-      import(new URL('analytics_core.mjs', document.baseURI).href)]);
-    return {duckdb, core};
+      import(new URL('analytics_core.mjs', document.baseURI).href),
+      import(new URL('access_scope.mjs', document.baseURI).href)]);
+    return {duckdb, core, access};
   }
   function safeUrl(url) {
     const result = new URL(url, location.origin);
@@ -155,7 +161,7 @@
   }
   async function obtainManifest() {
     if (context.fixture === true && isLoopback && context.orgId === 'org_3')
-      return {schemaVersion: 1, datasetVersion: 'sanitized-dev-fixture',
+      return {schemaVersion: snapshotSchemaVersion, datasetVersion: 'sanitized-dev-fixture',
         sources: Object.fromEntries(['users','punches','approvals','locations','activity']
           .map(name => [name, `dev_fixture/${name}.csv`]))};
     if (context.gasEndpoint) {
@@ -170,6 +176,23 @@
     }
     if (!context.token || !context.manifestUrl) throw new Error('Host session required');
     return JSON.parse(await fetchText(context.manifestUrl));
+  }
+  async function obtainBundledSnapshot() {
+    if (context.fixture === true && isLoopback && context.orgId === 'org_3') return null;
+    if (!context.gasEndpoint) return null;
+    const response = await postGas('dashboardSnapshot');
+    const result = await response.json();
+    // Keep the existing manifest/CSV route usable while a deployed GAS
+    // project is being upgraded. Authentication and server errors are not
+    // treated as an endpoint-compatibility fallback.
+    if (result?.error === 'Invalid POST action') return null;
+    if (result.status && result.status !== 'ok') {
+      if (['unauthorized', 'forbidden'].includes(String(result.status).toLowerCase()) ||
+          ['SESSION_EXPIRED', 'UNAUTHORIZED', 'FORBIDDEN'].includes(result.code)) send('SESSION_EXPIRED');
+      throw new Error('Authorized dataset unavailable');
+    }
+    if (!result.manifest || !result.datasets) throw new Error('Invalid dashboard snapshot response');
+    return {manifest: result.manifest, datasets: result.datasets};
   }
   async function datasetText(name, next) {
     if (context.fixture === true && isLoopback && context.orgId === 'org_3')
@@ -190,7 +213,10 @@
     return fetchText(next.sources[name]);
   }
   async function load() {
-    const {duckdb, core} = await getModules();
+    const cachedPromise = context.gasEndpoint
+      ? readCachedSnapshot().catch(() => null)
+      : Promise.resolve(null);
+    const {duckdb, core, access} = await getModules();
     if (!capability().webAssembly || !capability().worker)
       throw new Error('This device cannot run the analytics engine');
     const base = new URL('duckdb/', document.baseURI).href;
@@ -204,28 +230,45 @@
     await db.open({path: ':memory:', query: {castBigIntToDouble: true,
       castDecimalToDouble: true, castTimestampToDate: false}});
     conn = await db.connect();
-    const cached = context.gasEndpoint ? await readCachedSnapshot().catch(() => null) : null;
+    const cached = await cachedPromise;
     if (cached) {
       try {
         const snapshot = {manifest: cached.manifest, datasets: cached.datasets};
-        await applySnapshot(snapshot, core);
-        activeSnapshot = snapshot;
+        activeSnapshot = await applySnapshot(snapshot, core, access);
       } catch (_) {
         await removeCachedSnapshot().catch(() => {});
       }
     }
     if (!activeSnapshot) {
       const snapshot = await downloadSnapshot(core);
-      await applySnapshot(snapshot, core);
-      activeSnapshot = snapshot;
-      if (context.gasEndpoint) await writeCachedSnapshot(snapshot).catch(() => {});
+      activeSnapshot = await applySnapshot(snapshot, core, access);
+      if (context.gasEndpoint) await writeCachedSnapshot(activeSnapshot).catch(() => {});
     }
     return {capabilities: capability(), version: manifest.datasetVersion,
       bundle: bundle.mainModule.split('/').pop()};
   }
   async function downloadSnapshot(core) {
+    const bundled = await obtainBundledSnapshot();
+    if (bundled) {
+      const next = bundled.manifest;
+      if (next.schemaVersion !== snapshotSchemaVersion) throw new Error('Unsupported dataset schema');
+      const datasets = {};
+      for (const name of Object.keys(core.schemas)) {
+        const available = next.datasets?.[name] === true;
+        if (name === 'activity' && !available) { datasets[name] = null; continue; }
+        if (!available || typeof bundled.datasets[name] !== 'string')
+          throw new Error(`Missing ${name} source`);
+        const content = bundled.datasets[name];
+        const header = content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+          .split(',').map(v => v.replaceAll('"',''));
+        if (core.required[name].some(field => !header.includes(field)))
+          throw new Error(`Invalid ${name} schema`);
+        datasets[name] = content;
+      }
+      return {manifest: next, datasets};
+    }
     const next = await obtainManifest();
-    if (next.schemaVersion !== 1) throw new Error('Unsupported dataset schema');
+    if (next.schemaVersion !== snapshotSchemaVersion) throw new Error('Unsupported dataset schema');
     const names = Object.keys(core.schemas);
     const datasets = {};
     await Promise.all(names.map(async name => {
@@ -243,12 +286,14 @@
     }));
     return {manifest: next, datasets};
   }
-  async function applySnapshot(snapshot, core) {
+  async function applySnapshot(snapshot, core, access) {
+    const scoped = access.scopeDatasets(snapshot.datasets, context);
+    const scopedSnapshot = {manifest: snapshot.manifest, datasets: scoped.datasets, scope: scoped.scope};
     const sourceHeaders = {};
     const names = Object.keys(core.schemas);
     try {
       for (const name of names) {
-        const content = snapshot.datasets[name];
+        const content = scoped.datasets[name];
         if (content === null && name === 'activity') {
           await conn.query(`CREATE OR REPLACE TABLE incoming_${name} (${core.schemas.activity})`);
           sourceHeaders[name] = [];
@@ -289,19 +334,19 @@
     } finally {
       for (const name of names) await conn.query(`DROP TABLE IF EXISTS incoming_${name}`).catch(() => {});
     }
+    return scopedSnapshot;
   }
   async function refreshSnapshot() {
-    const {core} = await getModules();
+    const {core, access} = await getModules();
     const previous = activeSnapshot;
     const next = await downloadSnapshot(core); // Always obtains a fresh manifest.
-    await applySnapshot(next, core);
-    activeSnapshot = next;
+    const applied = await applySnapshot(next, core, access);
+    activeSnapshot = applied;
     if (context.gasEndpoint) {
-      try { await writeCachedSnapshot(next); }
+      try { await writeCachedSnapshot(applied); }
       catch (error) {
         if (previous) {
-          await applySnapshot(previous, core);
-          activeSnapshot = previous;
+          activeSnapshot = await applySnapshot(previous, core, access);
         }
         throw error;
       }

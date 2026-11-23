@@ -1,8 +1,9 @@
-// Pure query contract, also exercised by Node tests. Snapshot CSVs must be
-// authorized and normalized by the server before they reach this module.
+// Pure query contract, also exercised by Node tests. Snapshot CSVs are
+// normalized by GAS and hierarchy-scoped by the dashboard bridge before they
+// reach this module.
 export const required = {
-  users: ['employee_id', 'name', 'status', 'office'],
-  punches: ['punch_id', 'employee_id', 'date', 'timestamp', 'punch_type', 'status', 'reason', 'location_id'],
+  users: ['employee_id', 'name', 'status', 'office', 'email', 'manager_email'],
+  punches: ['punch_id', 'employee_id', 'date', 'time', 'timestamp', 'punch_type', 'status', 'reason', 'location_id'],
   approvals: ['punch_id', 'employee_id', 'status', 'timestamp'],
   locations: ['location_id', 'name', 'latitude', 'longitude', 'status'],
   activity: ['activity_id', 'employee_id', 'timestamp', 'nearest_location_id', 'distance_m'],
@@ -39,8 +40,8 @@ export function activityPredicates(filter) {
   return parts.length ? 'WHERE ' + parts.join(' AND ') : '';
 }
 export const schemas = {
-  users: 'employee_id VARCHAR, name VARCHAR, status VARCHAR, office VARCHAR',
-  punches: 'punch_id VARCHAR, employee_id VARCHAR, date VARCHAR, timestamp VARCHAR, punch_type VARCHAR, status VARCHAR, reason VARCHAR, reason_code VARCHAR, location_id VARCHAR, latitude VARCHAR, longitude VARCHAR',
+  users: 'employee_id VARCHAR, name VARCHAR, status VARCHAR, office VARCHAR, email VARCHAR, manager_email VARCHAR',
+  punches: 'punch_id VARCHAR, employee_id VARCHAR, date VARCHAR, time VARCHAR, timestamp VARCHAR, punch_type VARCHAR, status VARCHAR, reason VARCHAR, reason_code VARCHAR, location_id VARCHAR, latitude VARCHAR, longitude VARCHAR',
   approvals: 'punch_id VARCHAR, employee_id VARCHAR, status VARCHAR, timestamp VARCHAR',
   locations: 'location_id VARCHAR, name VARCHAR, latitude VARCHAR, longitude VARCHAR, status VARCHAR',
   activity: 'activity_id VARCHAR, employee_id VARCHAR, timestamp VARCHAR, nearest_location_id VARCHAR, distance_m VARCHAR, latitude VARCHAR, longitude VARCHAR',
@@ -139,7 +140,7 @@ export function queries(filter, policyInput = {}) {
        ${p} ${where ? 'AND' : 'WHERE'} p.status='Pending'
        GROUP BY u.employee_id,u.name ORDER BY u.name`,
     leaves: `SELECT p.punch_id AS id,u.employee_id AS employeeId,u.name,
-       p.date,p.timestamp,p.status,p.reason,p.punch_type AS punchType,
+       p.date,p.time,p.timestamp,p.status,p.reason,p.punch_type AS punchType,
        l.name AS locationName,p.location_id AS locationId,
        try_cast(p.latitude AS DOUBLE) AS latitude,try_cast(p.longitude AS DOUBLE) AS longitude
        FROM punch_fact p JOIN raw_users u USING(employee_id)
@@ -197,7 +198,7 @@ export function queries(filter, policyInput = {}) {
        LEFT JOIN raw_locations l ON l.location_id=a.nearest_location_id ${activityWhere}
        ORDER BY a.timestamp,a.activity_id`,
     punchPoints: `SELECT p.punch_id AS id,p.employee_id AS employeeId,u.name,
-       p.date,p.timestamp,p.punch_type AS punchType,p.status,p.reason,
+       p.date,p.time,p.timestamp,p.punch_type AS punchType,p.status,p.reason,
        p.reason_code AS reasonCode,p.location_id AS locationId,
        l.name AS locationName,
        try_cast(p.latitude AS DOUBLE) AS latitude,
@@ -238,7 +239,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
     const where=predicates(filter), suffix=where?'AND':'WHERE';
     const p=`FROM punch_fact p JOIN raw_users u USING(employee_id)
       LEFT JOIN raw_locations l ON l.location_id=p.location_id ${where}`;
-    const fields=`p.punch_id AS id,p.employee_id AS employeeId,u.name,p.date,p.timestamp,
+    const fields=`p.punch_id AS id,p.employee_id AS employeeId,u.name,p.date,p.time,p.timestamp,
       p.punch_type AS punchType,p.status,p.reason,p.reason_code AS reasonCode,
       l.name AS locationName,p.location_id AS locationId`;
     const reasons=reasonClassification('p');
@@ -289,7 +290,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
       UNION ALL SELECT 'backlog' AS rule,* FROM punch_events
         WHERE employeeId IN (SELECT employeeId FROM backlog) AND status IN ('Pending','Rejected')
       UNION ALL SELECT 'distance' AS rule,a.activity_id AS id,a.employee_id AS employeeId,
-        u.name,left(a.timestamp,10) AS date,a.timestamp,'Activity' AS punchType,
+        u.name,left(a.timestamp,10) AS date,NULL AS time,a.timestamp,'Activity' AS punchType,
         NULL AS status,concat(a.distance_m,' m from site') AS reason,
         NULL AS reasonCode,
         l.name AS locationName,a.nearest_location_id AS locationId
@@ -306,7 +307,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
   }
   if (kind === 'approval') {
     const base = predicates({...filter, employees: [id]});
-    return `SELECT p.punch_id AS id,p.date,p.timestamp,p.punch_type AS punchType,
+    return `SELECT p.punch_id AS id,p.date,p.time,p.timestamp,p.punch_type AS punchType,
       p.status,p.reason,p.location_id AS locationId,
       try_cast(p.latitude AS DOUBLE) AS latitude,
       try_cast(p.longitude AS DOUBLE) AS longitude FROM punch_fact p
@@ -316,7 +317,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
   if (kind === 'location') {
     const base = predicates({...filter, locations: [id]});
     return `SELECT p.punch_id AS id,u.employee_id AS employeeId,u.name,
-      p.date,p.timestamp,p.punch_type AS punchType,p.status,p.reason,
+      p.date,p.time,p.timestamp,p.punch_type AS punchType,p.status,p.reason,
       try_cast(p.latitude AS DOUBLE) AS latitude,
       try_cast(p.longitude AS DOUBLE) AS longitude
       FROM punch_fact p JOIN raw_users u USING (employee_id) ${base}
@@ -326,7 +327,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
     // Detail is an audit of the scoped employee and date, including every
     // source status. A dashboard status chip must not conceal rejected rows.
     const base = predicates({...filter, employees: [id],statuses:[],employeeStatus:'all'});
-    return `SELECT p.punch_id AS id,p.date,p.timestamp,p.punch_type AS punchType,
+    return `SELECT p.punch_id AS id,p.date,p.time,p.timestamp,p.punch_type AS punchType,
       p.status,p.reason,p.location_id AS locationId,l.name AS locationName,
       try_cast(p.latitude AS DOUBLE) AS latitude,
       try_cast(p.longitude AS DOUBLE) AS longitude
@@ -354,7 +355,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
     if(typeof pair.locationId!=='string'||typeof pair.employeeId!=='string')
       throw new Error('Invalid location employee key');
     const base=predicates({...filter,locations:[pair.locationId],employees:[pair.employeeId]});
-    return `SELECT p.punch_id AS id,p.date,p.timestamp,p.punch_type AS punchType,
+    return `SELECT p.punch_id AS id,p.date,p.time,p.timestamp,p.punch_type AS punchType,
       p.status,p.reason,p.location_id AS locationId,l.name AS locationName,
       try_cast(p.latitude AS DOUBLE) AS latitude,
       try_cast(p.longitude AS DOUBLE) AS longitude
@@ -379,7 +380,7 @@ export function detailsQuery(filter, kind, id, policyInput = {}) {
     const condition=key.rule==='rejected' ? "p.status='Rejected'" :
       key.rule==='outside' ? "lower(p.reason) LIKE '%outside%'" :
         "p.status IN ('Pending','Rejected')";
-    return `SELECT p.punch_id AS id,p.date,p.timestamp,p.punch_type AS punchType,
+    return `SELECT p.punch_id AS id,p.date,p.time,p.timestamp,p.punch_type AS punchType,
       p.status,p.reason,l.name AS locationName,p.location_id AS locationId,
       try_cast(p.latitude AS DOUBLE) AS latitude,try_cast(p.longitude AS DOUBLE) AS longitude
       FROM punch_fact p JOIN raw_users u USING(employee_id)
