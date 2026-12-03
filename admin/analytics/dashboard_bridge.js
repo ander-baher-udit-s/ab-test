@@ -5,8 +5,27 @@
     catch (_) { return location.origin; }
   })();
   let pendingInit;
+  let epoch = 0, requestAbort, querySerial = 0, dbQueue = Promise.resolve();
+  let stableResults, lastOverview, performanceReport = {build: '2026.12.03-p14', spans: []};
+  const record = (name, start, extra = {}) => {
+    performanceReport.spans.push({name, startMs: start, durationMs: performance.now() - start, ...extra});
+    if (performanceReport.spans.length > 160) performanceReport.spans.shift();
+  };
+  const measured = async (name, task) => {
+    const start = performance.now();
+    try { return await task(); } finally { record(name, start); }
+  };
+  const assertSession = expected => {
+    if (expected !== epoch) throw new Error('Dashboard session changed');
+  };
+  function withDatabase(task) {
+    const expected = epoch;
+    const work = dbQueue.then(() => { assertSession(expected); return task(expected); });
+    dbQueue = work.catch(() => {});
+    return work;
+  }
   const bridgeVersion = 1;
-  const patchVersion = '2026.10.27-p12';
+  const patchVersion = '2026.12.03-p14';
   const isLoopback = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
   const params = new URL(location.href).searchParams;
   const explicitFixture = params.get('devFixture') === 'org_3';
@@ -110,8 +129,8 @@
   async function getModules() {
     const [duckdb, core, access] = await Promise.all([
       globalThis.duckdbWasmReady,
-      import(new URL('analytics_core.mjs', document.baseURI).href),
-      import(new URL('access_scope.mjs', document.baseURI).href)]);
+      import(new URL('analytics_core.mjs?v=' + patchVersion, document.baseURI).href),
+      import(new URL('access_scope.mjs?v=' + patchVersion, document.baseURI).href)]);
     return {duckdb, core, access};
   }
   function safeUrl(url) {
@@ -143,7 +162,7 @@
     const response = await fetch(gasEndpoint(), {method: 'POST', mode: 'cors',
       credentials: 'omit', cache: 'no-store',
       headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
-      body: gasForm(action, extra).toString(), redirect: 'follow'});
+      body: gasForm(action, extra).toString(), redirect: 'follow', signal: requestAbort?.signal});
     if (response.status === 401 || response.status === 403) {
       send('SESSION_EXPIRED'); throw new Error('Session expired');
     }
@@ -180,8 +199,12 @@
   async function obtainBundledSnapshot() {
     if (context.fixture === true && isLoopback && context.orgId === 'org_3') return null;
     if (!context.gasEndpoint) return null;
+    const requestStart = performance.now();
     const response = await postGas('dashboardSnapshot');
-    const result = await response.json();
+    const result = await measured('snapshotJsonDecode', () => response.json());
+    record('snapshotRequest', requestStart);
+    if (result.diagnostics) performanceReport.gas = {requestId: result.diagnostics.requestId,
+      serverElapsedMs: result.diagnostics.serverElapsedMs};
     // Keep the existing manifest/CSV route usable while a deployed GAS
     // project is being upgraded. Authentication and server errors are not
     // treated as an endpoint-compatibility fallback.
@@ -213,37 +236,66 @@
     return fetchText(next.sources[name]);
   }
   async function load() {
+    const expected = epoch;
     const cachedPromise = context.gasEndpoint
-      ? readCachedSnapshot().catch(() => null)
+      ? measured('cacheRead', () => readCachedSnapshot().catch(() => null))
       : Promise.resolve(null);
-    const {duckdb, core, access} = await getModules();
-    if (!capability().webAssembly || !capability().worker)
-      throw new Error('This device cannot run the analytics engine');
-    const base = new URL('duckdb/', document.baseURI).href;
-    const bundles = {
-      mvp: {mainModule: base + 'duckdb-mvp.wasm', mainWorker: base + 'duckdb-browser-mvp.worker.js'},
-      eh: {mainModule: base + 'duckdb-eh.wasm', mainWorker: base + 'duckdb-browser-eh.worker.js'},
-    };
-    const bundle = await duckdb.selectBundle(bundles);
-    db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(bundle.mainWorker));
-    await db.instantiate(bundle.mainModule);
-    await db.open({path: ':memory:', query: {castBigIntToDouble: true,
-      castDecimalToDouble: true, castTimestampToDate: false}});
-    conn = await db.connect();
-    const cached = await cachedPromise;
-    if (cached) {
-      try {
-        const snapshot = {manifest: cached.manifest, datasets: cached.datasets};
-        activeSnapshot = await applySnapshot(snapshot, core, access);
-      } catch (_) {
-        await removeCachedSnapshot().catch(() => {});
-      }
+    const modulesPromise = measured('modules', getModules);
+    // Start data retrieval independently of Worker/Wasm initialization. A cache
+    // hit still avoids GAS, and rejection is observed immediately by Promise.all.
+    const snapshotPromise = (async () => {
+      const cached = await cachedPromise;
+      assertSession(expected);
+      performanceReport.cache = cached ? 'hit' : 'miss';
+      if (cached) return {snapshot: {manifest: cached.manifest, datasets: cached.datasets}, cached: true};
+      const {core} = await modulesPromise;
+      assertSession(expected);
+      return {snapshot: await downloadSnapshot(core), cached: false};
+    })();
+    const enginePromise = (async () => {
+      const {duckdb} = await modulesPromise;
+      assertSession(expected);
+      if (!capability().webAssembly || !capability().worker)
+        throw new Error('This device cannot run the analytics engine');
+      const base = new URL('duckdb/', document.baseURI).href;
+      const bundles = {
+        mvp: {mainModule: base + 'duckdb-mvp.wasm?v=1.32.0', mainWorker: base + 'duckdb-browser-mvp.worker.js?v=1.32.0'},
+        eh: {mainModule: base + 'duckdb-eh.wasm?v=1.32.0', mainWorker: base + 'duckdb-browser-eh.worker.js?v=1.32.0'},
+      };
+      const bundle = await duckdb.selectBundle(bundles);
+      assertSession(expected);
+      db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(bundle.mainWorker));
+      await measured('engineInstantiate', () => db.instantiate(bundle.mainModule));
+      assertSession(expected);
+      await db.open({path: ':memory:', query: {castBigIntToDouble: true,
+        castDecimalToDouble: true, castTimestampToDate: false}});
+      conn = await db.connect();
+      return bundle;
+    })();
+    // Wait for both branches on failure too, so teardown never races a Worker
+    // that is still being created by the other branch.
+    enginePromise.catch(() => { if (expected === epoch) requestAbort?.abort(); });
+    const settled = await Promise.allSettled([enginePromise, snapshotPromise]);
+    assertSession(expected);
+    const failed = settled.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    const bundle = settled[0].value;
+    let {snapshot, cached} = settled[1].value;
+    const {core, access} = await modulesPromise;
+    try {
+      activeSnapshot = await measured('snapshotImport', () => applySnapshot(snapshot, core, access));
+    } catch (error) {
+      if (!cached) throw error;
+      await removeCachedSnapshot().catch(() => {});
+      assertSession(expected);
+      performanceReport.cache = 'invalid';
+      snapshot = await downloadSnapshot(core);
+      cached = false;
+      activeSnapshot = await measured('snapshotImport', () => applySnapshot(snapshot, core, access));
     }
-    if (!activeSnapshot) {
-      const snapshot = await downloadSnapshot(core);
-      activeSnapshot = await applySnapshot(snapshot, core, access);
-      if (context.gasEndpoint) await writeCachedSnapshot(activeSnapshot).catch(() => {});
-    }
+    assertSession(expected);
+    if (!cached && context.gasEndpoint)
+      await measured('cacheWrite', () => writeCachedSnapshot(activeSnapshot).catch(() => {}));
     return {capabilities: capability(), version: manifest.datasetVersion,
       bundle: bundle.mainModule.split('/').pop()};
   }
@@ -287,7 +339,9 @@
     return {manifest: next, datasets};
   }
   async function applySnapshot(snapshot, core, access) {
+    const scopeStart = performance.now();
     const scoped = access.scopeDatasets(snapshot.datasets, context);
+    record('hierarchyScope', scopeStart);
     const scopedSnapshot = {manifest: snapshot.manifest, datasets: scoped.datasets, scope: scoped.scope};
     const sourceHeaders = {};
     const names = Object.keys(core.schemas);
@@ -321,12 +375,15 @@
       await conn.query('BEGIN TRANSACTION');
       try {
         await conn.query('DROP VIEW IF EXISTS punch_fact');
-        for (const name of names)
-          await conn.query(`CREATE OR REPLACE TABLE raw_${name} AS SELECT * FROM incoming_${name}`);
+        for (const name of names) {
+          await conn.query(`DROP TABLE IF EXISTS raw_${name}`);
+          await conn.query(`ALTER TABLE incoming_${name} RENAME TO raw_${name}`);
+        }
         await conn.query(`CREATE OR REPLACE VIEW punch_fact AS SELECT *${optionalPunchFields.length
           ? ', ' + optionalPunchFields.join(', ') : ''} FROM raw_punches`);
         await conn.query('COMMIT');
         manifest = snapshot.manifest;
+        stableResults = lastOverview = undefined;
       } catch (error) {
         await conn.query('ROLLBACK').catch(() => {});
         throw error;
@@ -382,34 +439,110 @@
       const anchor=document.createElement('a');anchor.href=url;anchor.download=filename;
       anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     },
+    getPerformanceReport() {
+      return JSON.parse(json({...performanceReport, sinceNavigationMs: performance.now()}));
+    },
+    recordClientTiming(name, durationMs) {
+      if (!['dartDecode','firstOverviewFrame'].includes(name) || !Number.isFinite(durationMs)) return;
+      record(name, performance.now() - durationMs);
+      if (name === 'firstOverviewFrame' && performanceReport.firstOverviewMs == null)
+        performanceReport.firstOverviewMs = performance.now();
+    },
     async initialize(input) {
-      context = typeof input === 'string' ? JSON.parse(input) : input;
-      // The persistent cache is scoped to the supplied GAS deployment and auth
-      // context; a normal reopen may therefore avoid a new export.
-      initPromise ??= load();
+      if (!initPromise) {
+        context = typeof input === 'string' ? JSON.parse(input) : input;
+        requestAbort = new AbortController();
+        performanceReport = {build: patchVersion, contextReceivedMs: performance.now(), spans: []};
+        initPromise = measured('initialize', load).catch(async error => {
+          // A failed start must not leak a worker or database connection.
+          if (conn) await conn.close().catch(() => {});
+          if (db) await db.terminate().catch(() => {});
+          conn = db = undefined;
+          throw error;
+        });
+      }
       return json(await initPromise);
     },
     async query(input) {
-      await initPromise;
+      const serial = ++querySerial;
       const filter = typeof input === 'string' ? JSON.parse(input) : input;
-      const {core} = await getModules();
-      currentFilter = filter;
-      const start = performance.now();
-      const statements = core.queries(filter,context?.metricPolicy), output = {};
-      for (const [name, sql] of Object.entries(statements)) output[name] = rows(await conn.query(sql));
-      return json({generation: filter.generation, queryMs: performance.now()-start,
-        datasetVersion: manifest.datasetVersion, ...output});
+      await initPromise;
+      return withDatabase(async expected => {
+        if (serial !== querySerial) throw new Error('Superseded dashboard query');
+        const {core} = await getModules();
+        const start = performance.now();
+        const {generation, ...selection} = filter;
+        const selectionKey = json(selection);
+        if (lastOverview?.key === selectionKey) {
+          currentFilter = {...filter};
+          return json({generation, queryMs: 0, datasetVersion: manifest.datasetVersion, ...lastOverview.output});
+        }
+        const statements = core.queries(filter,context?.metricPolicy), output = {};
+        const unused = new Set(['activitySummary','activity','activityPoints','observedLocations','punchPoints','leaves']);
+        const stable = new Set(['facets','statusOptions','range']);
+        for (const [name, sql] of Object.entries(statements)) {
+          assertSession(expected);
+          if (serial !== querySerial) throw new Error('Superseded dashboard query');
+          if (unused.has(name)) continue;
+          if (stable.has(name) && stableResults?.[name]) output[name] = stableResults[name];
+          else {
+            output[name] = await measured('query:' + name, async () => rows(await conn.query(sql)));
+          }
+        }
+        assertSession(expected);
+        if (serial !== querySerial) throw new Error('Superseded dashboard query');
+        stableResults = Object.fromEntries([...stable].map(name => [name, output[name]]));
+        currentFilter = {...filter};
+        lastOverview = {key: selectionKey, output};
+        const encodeStart = performance.now();
+        const result = json({generation: filter.generation, queryMs: performance.now()-start,
+          datasetVersion: manifest.datasetVersion, ...output});
+        record('overviewEncode', encodeStart, {characters: result.length});
+        return result;
+      });
     },
     async details(kind, id) {
-      const {core} = await getModules();
-      return json(rows(await conn.query(core.detailsQuery(currentFilter, kind, id,context?.metricPolicy))));
+      const filter = {...currentFilter};
+      const version = manifest?.datasetVersion;
+      const serial = querySerial;
+      return withDatabase(async expected => {
+        if (serial !== querySerial) throw new Error('Superseded dashboard detail');
+        if (version !== manifest?.datasetVersion) throw new Error('Dataset changed');
+        const {core} = await getModules();
+        const result = await measured('detail:' + kind, async () =>
+          json(rows(await conn.query(core.detailsQuery(filter, kind, id,context?.metricPolicy)))));
+        assertSession(expected);
+        if (serial !== querySerial) throw new Error('Superseded dashboard detail');
+        return result;
+      });
     },
-    async refresh() {if (!conn) throw new Error('Not initialized');
-      await refreshSnapshot();
-      return json({datasetVersion: manifest.datasetVersion});},
-    async clearCache() { await clearPersistedCache(); },
-    async clear() {if (conn) await conn.close(); if (db) await db.terminate();
-      conn = db = context = manifest = currentFilter = initPromise = activeSnapshot = undefined;},
+    async refresh() {
+      ++querySerial;
+      return withDatabase(async expected => {
+        if (!conn) throw new Error('Not initialized');
+        await measured('refresh', refreshSnapshot);
+        assertSession(expected);
+        return json({datasetVersion: manifest.datasetVersion});
+      });
+    },
+    async clearCache() {
+      // Drain pending cache writers before deleting, so expiry/logout cannot
+      // recreate a scoped cache after it has been cleared.
+      ++epoch; ++querySerial;
+      requestAbort?.abort();
+      await initPromise?.catch(() => {});
+      await dbQueue;
+      await clearPersistedCache();
+    },
+    async clear() {
+      ++epoch; ++querySerial;
+      requestAbort?.abort();
+      await initPromise?.catch(() => {});
+      await dbQueue;
+      if (conn) await conn.close();
+      if (db) await db.terminate();
+      conn = db = context = manifest = currentFilter = initPromise = activeSnapshot = stableResults = lastOverview = undefined;
+    },
   };
   function receive(message, origin, source) {
     if (origin !== hostOrigin || (source && source !== window.parent && source !== window.opener)) return;

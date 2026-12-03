@@ -1,5 +1,5 @@
 (function () {
-  const firebaseSdkVersion = '12.13.0';
+  const firebaseSdkVersion = '13.3.0';
   const bridgeAppName = '__ab_push_bridge__';
   let firebaseModulesPromise = null;
   let workerRegistrationPromise = null;
