@@ -6,7 +6,7 @@
   })();
   let pendingInit;
   let epoch = 0, requestAbort, querySerial = 0, dbQueue = Promise.resolve();
-  let stableResults, lastOverview, performanceReport = {build: '2026.12.03-p14', spans: []};
+  let stableResults, lastOverview, performanceReport = {build: '2026.12.03-p15', spans: []};
   const record = (name, start, extra = {}) => {
     performanceReport.spans.push({name, startMs: start, durationMs: performance.now() - start, ...extra});
     if (performanceReport.spans.length > 160) performanceReport.spans.shift();
@@ -25,7 +25,7 @@
     return work;
   }
   const bridgeVersion = 1;
-  const patchVersion = '2026.12.03-p14';
+  const patchVersion = '2026.12.03-p15';
   const isLoopback = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
   const params = new URL(location.href).searchParams;
   const explicitFixture = params.get('devFixture') === 'org_3';
@@ -203,6 +203,8 @@
     const response = await postGas('dashboardSnapshot');
     const result = await measured('snapshotJsonDecode', () => response.json());
     record('snapshotRequest', requestStart);
+    if (!result || typeof result !== 'object' || Array.isArray(result))
+      throw new Error('Invalid dashboard snapshot response');
     if (result.diagnostics) performanceReport.gas = {requestId: result.diagnostics.requestId,
       serverElapsedMs: result.diagnostics.serverElapsedMs};
     // Keep the existing manifest/CSV route usable while a deployed GAS
@@ -214,7 +216,9 @@
           ['SESSION_EXPIRED', 'UNAUTHORIZED', 'FORBIDDEN'].includes(result.code)) send('SESSION_EXPIRED');
       throw new Error('Authorized dataset unavailable');
     }
-    if (!result.manifest || !result.datasets) throw new Error('Invalid dashboard snapshot response');
+    if (!result.manifest || typeof result.manifest !== 'object' || Array.isArray(result.manifest) ||
+        !result.datasets || typeof result.datasets !== 'object' || Array.isArray(result.datasets))
+      throw new Error('Invalid dashboard snapshot response');
     return {manifest: result.manifest, datasets: result.datasets};
   }
   async function datasetText(name, next) {
@@ -248,9 +252,13 @@
       assertSession(expected);
       performanceReport.cache = cached ? 'hit' : 'miss';
       if (cached) return {snapshot: {manifest: cached.manifest, datasets: cached.datasets}, cached: true};
-      const {core} = await modulesPromise;
-      assertSession(expected);
-      return {snapshot: await downloadSnapshot(core), cached: false};
+      // The authenticated HTTP request needs no DuckDB/analytics modules.
+      // Resolve the schema provider only after the bundled response arrives.
+      return {snapshot: await downloadSnapshot(async () => {
+        const {core} = await modulesPromise;
+        assertSession(expected);
+        return core;
+      }), cached: false};
     })();
     const enginePromise = (async () => {
       const {duckdb} = await modulesPromise;
@@ -299,26 +307,29 @@
     return {capabilities: capability(), version: manifest.datasetVersion,
       bundle: bundle.mainModule.split('/').pop()};
   }
+  function validateBundledSnapshot(bundled, core) {
+    const next = bundled.manifest;
+    if (next.schemaVersion !== snapshotSchemaVersion) throw new Error('Unsupported dataset schema');
+    const datasets = {};
+    for (const name of Object.keys(core.schemas)) {
+      const available = next.datasets?.[name] === true;
+      if (name === 'activity' && !available) { datasets[name] = null; continue; }
+      if (!available || typeof bundled.datasets[name] !== 'string')
+        throw new Error(`Missing ${name} source`);
+      const content = bundled.datasets[name];
+      const header = content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
+        .split(',').map(v => v.replaceAll('"',''));
+      if (core.required[name].some(field => !header.includes(field)))
+        throw new Error(`Invalid ${name} schema`);
+      datasets[name] = content;
+    }
+    return {manifest: next, datasets};
+  }
   async function downloadSnapshot(core) {
     const bundled = await obtainBundledSnapshot();
-    if (bundled) {
-      const next = bundled.manifest;
-      if (next.schemaVersion !== snapshotSchemaVersion) throw new Error('Unsupported dataset schema');
-      const datasets = {};
-      for (const name of Object.keys(core.schemas)) {
-        const available = next.datasets?.[name] === true;
-        if (name === 'activity' && !available) { datasets[name] = null; continue; }
-        if (!available || typeof bundled.datasets[name] !== 'string')
-          throw new Error(`Missing ${name} source`);
-        const content = bundled.datasets[name];
-        const header = content.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]
-          .split(',').map(v => v.replaceAll('"',''));
-        if (core.required[name].some(field => !header.includes(field)))
-          throw new Error(`Invalid ${name} schema`);
-        datasets[name] = content;
-      }
-      return {manifest: next, datasets};
-    }
+    // A provider defers module dependency until after the primary request.
+    core = typeof core === 'function' ? await core() : core;
+    if (bundled) return measured('snapshotValidation', () => validateBundledSnapshot(bundled, core));
     const next = await obtainManifest();
     if (next.schemaVersion !== snapshotSchemaVersion) throw new Error('Unsupported dataset schema');
     const names = Object.keys(core.schemas);
